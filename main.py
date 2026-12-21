@@ -1,25 +1,25 @@
 import warnings
 warnings.filterwarnings("ignore")
 
-import matplotlib.pyplot as plt
-import matplotlib.font_manager as fm
-import platform
-
-# 한글 폰트 설정
-if platform.system() == "Windows":
-    plt.rcParams["font.family"] = "Malgun Gothic"
-elif platform.system() == "Darwin":
-    plt.rcParams["font.family"] = "AppleGothic"
-else:
-    # Streamlit Cloud(Linux)
-    plt.rcParams["font.family"] = "DejaVu Sans"
-
-plt.rcParams["axes.unicode_minus"] = False
-
 import numpy as np
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+
+# 한글 폰트 설정: Streamlit Cloud에서는 packages.txt로 설치한 Noto CJK 사용
+try:
+    fm.findfont("Noto Sans CJK KR", fallback_to_default=False)
+    plt.rcParams["font.family"] = "Noto Sans CJK KR"
+except Exception:
+    # 로컬 Windows 환경의 기본 한글 폰트
+    try:
+        fm.findfont("Malgun Gothic", fallback_to_default=False)
+        plt.rcParams["font.family"] = "Malgun Gothic"
+    except Exception:
+        # 한글 폰트가 없는 환경에서도 마이너스 기호가 깨지지 않도록 설정
+        pass
+plt.rcParams["axes.unicode_minus"] = False
 
 from sklearn.model_selection import train_test_split
 from sklearn.impute import SimpleImputer

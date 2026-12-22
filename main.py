@@ -1,447 +1,273 @@
 import warnings
-warnings.filterwarnings("ignore")
+warnings.filterwarnings('ignore')
 
+import io
 import numpy as np
 import pandas as pd
 import streamlit as st
 import matplotlib.pyplot as plt
 import matplotlib.font_manager as fm
 
-# 한글 폰트 설정: Streamlit Cloud에서는 packages.txt로 설치한 Noto CJK 사용
-try:
-    fm.findfont("Noto Sans CJK KR", fallback_to_default=False)
-    plt.rcParams["font.family"] = "Noto Sans CJK KR"
-except Exception:
-    # 로컬 Windows 환경의 기본 한글 폰트
+# Korean font support (Streamlit Community Cloud: packages.txt installs Noto CJK)
+for font_name in ['Noto Sans CJK KR', 'Malgun Gothic', 'AppleGothic']:
     try:
-        fm.findfont("Malgun Gothic", fallback_to_default=False)
-        plt.rcParams["font.family"] = "Malgun Gothic"
+        fm.findfont(font_name, fallback_to_default=False)
+        plt.rcParams['font.family'] = font_name
+        break
     except Exception:
-        # 한글 폰트가 없는 환경에서도 마이너스 기호가 깨지지 않도록 설정
-        pass
-plt.rcParams["axes.unicode_minus"] = False
+        continue
+plt.rcParams['axes.unicode_minus'] = False
 
 from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import MinMaxScaler, LabelEncoder
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import (
-    accuracy_score,
-    f1_score,
-    cohen_kappa_score,
-    mean_absolute_error,
-    confusion_matrix,
-    classification_report,
-)
+from sklearn.metrics import (accuracy_score, f1_score, cohen_kappa_score,
+                             mean_absolute_error, confusion_matrix)
 
 try:
     from statsmodels.miscmodels.ordinal_model import OrderedModel
-    STATSMODELS_AVAILABLE = True
+    HAS_STATSMODELS = True
 except ImportError:
-    STATSMODELS_AVAILABLE = False
+    HAS_STATSMODELS = False
 
+st.set_page_config(page_title='인도 대기질 등급 예측 AI', page_icon='🌫️', layout='wide')
 
-# ------------------------------------------------------------
-# 기본 설정
-# ------------------------------------------------------------
-st.set_page_config(
-    page_title="인도 대기질 등급 예측 AI",
-    page_icon="🌫️",
-    layout="wide",
-)
+TARGET = 'AQI_Bucket'
+CORE_FEATURES = ['PM2.5', 'PM10', 'NO2', 'NH3', 'CO', 'SO2', 'O3']
+ALL_GAS_FEATURES = ['PM2.5', 'PM10', 'NO', 'NO2', 'NOx', 'NH3', 'CO', 'SO2', 'O3', 'Benzene', 'Toluene', 'Xylene']
+CLASS_ORDER = ['Good', 'Satisfactory', 'Moderate', 'Poor', 'Very Poor', 'Severe']
 
-FEATURES = ["PM2.5", "PM10", "NO2", "NH3", "CO", "SO2", "O3"]
-CLASS_ORDER = ["Good", "Satisfactory", "Moderate", "Poor", "Very Poor", "Severe"]
-TARGET = "AQI_Bucket"
-
-st.title("🌫️ 인도 대기질 등급 예측 AI")
-st.caption("대기오염물질 데이터를 이용해 대기질 등급을 예측하고 머신러닝 모델의 성능을 비교합니다.")
-
-st.info(
-    "사용 데이터: Kaggle의 Air Quality Data in India 중 city_day.csv "
-    "| 기본 분석 설정: 훈련·테스트 8:2, random_state=42, 핵심 변수 7개"
-)
+st.title('🌫️ 인도 대기질 등급 예측 AI')
+st.caption('7개 핵심 기체 변수와 12개 전체 기체 변수를 선택해 전처리 및 3가지 분류 모델을 비교합니다.')
 
 with st.sidebar:
-    st.header("분석 설정")
-    test_size = st.slider("테스트 데이터 비율", 0.1, 0.4, 0.2, 0.05)
-    random_state = st.number_input("Random state", min_value=0, max_value=9999, value=42, step=1)
-    n_estimators = st.slider("랜덤 포레스트 트리 개수", 100, 1000, 500, 100)
-    run_button = st.button("모델 학습 및 분석 실행", type="primary", use_container_width=True)
+    st.header('분석 설정')
+    feature_mode = st.radio('사용할 기체 변수', ['핵심 기체 7개', '전체 기체 12개'], index=0)
+    features = CORE_FEATURES if feature_mode == '핵심 기체 7개' else ALL_GAS_FEATURES
+    test_size = st.slider('테스트 데이터 비율', 0.1, 0.4, 0.2, 0.05)
+    random_state = st.number_input('Random state', min_value=0, max_value=9999, value=42, step=1)
+    n_estimators = st.slider('랜덤 포레스트 트리 개수', 100, 1000, 500, 100)
+    run = st.button('모델 학습 및 분석 실행', type='primary', use_container_width=True)
 
-st.markdown(
-    """
-    **분석 대상 등급:** Good → Satisfactory → Moderate → Poor → Very Poor → Severe
+st.info('분석 순서: City·Date·AQI 제외 → AQI_Bucket 결측 행 제거 → 8:2 분할 → Min-Max 정규화 → 평균값/중앙값 대체 → 3개 모델 비교')
+st.markdown('**예측 등급 순서:** Good → Satisfactory → Moderate → Poor → Very Poor → Severe')
 
-    앱을 시작하려면 `city_day.csv` 파일을 업로드하세요. 파일은 Kaggle의
-    *Air Quality Data in India* 데이터셋에서 받을 수 있습니다.
-    """
-)
-
-uploaded_file = st.file_uploader("city_day.csv 업로드", type=["csv"])
-
-if uploaded_file is None:
-    st.warning("먼저 city_day.csv 파일을 업로드하세요.")
+uploaded = st.file_uploader('Kaggle의 city_day.csv 업로드', type=['csv'])
+if uploaded is None:
+    st.warning('분석을 시작하려면 city_day.csv 파일을 업로드하세요.')
     st.stop()
 
 try:
-    raw_df = pd.read_csv(uploaded_file)
-except Exception as exc:
-    st.error(f"CSV 파일을 읽을 수 없습니다: {exc}")
+    raw = pd.read_csv(uploaded)
+except Exception as e:
+    st.error(f'CSV를 읽을 수 없습니다: {e}')
     st.stop()
 
-if TARGET not in raw_df.columns:
-    st.error(f"업로드한 파일에 '{TARGET}' 열이 없습니다. 올바른 city_day.csv인지 확인하세요.")
+missing_cols = [c for c in features + [TARGET] if c not in raw.columns]
+if missing_cols:
+    st.error('필수 열이 없습니다: ' + ', '.join(missing_cols))
     st.stop()
 
-missing_features = [col for col in FEATURES if col not in raw_df.columns]
-if missing_features:
-    st.error(f"필수 오염물질 열이 없습니다: {', '.join(missing_features)}")
-    st.stop()
+st.header('1. 원본 데이터 확인')
+a, b, c = st.columns(3)
+a.metric('원본 행 수', f'{len(raw):,}')
+b.metric('원본 열 수', f'{raw.shape[1]:,}')
+c.metric('분석 변수 수', len(features))
+with st.expander('원본 데이터 미리보기'):
+    st.dataframe(raw.head(20), use_container_width=True)
+with st.expander('원본 결측치 현황'):
+    miss = raw.isna().sum().to_frame('결측치 수')
+    miss['결측 비율(%)'] = (miss['결측치 수'] / len(raw) * 100).round(2)
+    st.dataframe(miss, use_container_width=True)
 
-# ------------------------------------------------------------
-# 데이터 개요 및 전처리
-# ------------------------------------------------------------
-st.header("1. 데이터 확인")
-c1, c2, c3 = st.columns(3)
-c1.metric("원본 데이터 행 수", f"{len(raw_df):,}")
-c2.metric("원본 변수 수", f"{raw_df.shape[1]:,}")
-c3.metric("도시 수", f"{raw_df['City'].nunique():,}" if "City" in raw_df.columns else "정보 없음")
-
-with st.expander("원본 데이터 미리보기"):
-    st.dataframe(raw_df.head(20), use_container_width=True)
-
-with st.expander("원본 데이터 결측치 확인"):
-    missing_table = raw_df.isna().sum().rename("결측치 수").to_frame()
-    missing_table["결측 비율(%)"] = (missing_table["결측치 수"] / len(raw_df) * 100).round(2)
-    st.dataframe(missing_table, use_container_width=True)
-
-# AQI_Bucket에 결측치가 있는 행 제거
-data = raw_df[raw_df[TARGET].notna()].copy()
-
-# 등급 이름 표준화
+# Drop rows without target; retain all selected pollutant columns.
+data = raw.loc[raw[TARGET].notna(), features + [TARGET]].copy()
 data[TARGET] = data[TARGET].astype(str).str.strip()
-valid_labels = [label for label in CLASS_ORDER if label in set(data[TARGET])]
-unexpected = sorted(set(data[TARGET]) - set(CLASS_ORDER))
-if unexpected:
-    st.warning(f"기본 등급 목록에 없는 값은 제외합니다: {unexpected}")
-    data = data[data[TARGET].isin(CLASS_ORDER)].copy()
-
-if data.empty:
-    st.error("유효한 AQI_Bucket 데이터가 없습니다.")
+data = data[data[TARGET].isin(CLASS_ORDER)].copy()
+for col in features:
+    data[col] = pd.to_numeric(data[col], errors='coerce')
+class_order = [x for x in CLASS_ORDER if x in data[TARGET].unique()]
+if len(class_order) < 2:
+    st.error('학습에 필요한 대기질 등급이 2개 미만입니다.')
     st.stop()
 
-# 선택된 7개 핵심 변수 및 목표 변수만 사용
-model_df = data[FEATURES + [TARGET]].copy()
-for col in FEATURES:
-    model_df[col] = pd.to_numeric(model_df[col], errors="coerce")
+st.header('2. 전처리 결과')
+x1, x2, x3 = st.columns(3)
+x1.metric('정답 결측 제거 후 행 수', f'{len(data):,}')
+x2.metric('사용 기체 변수', len(features))
+x3.metric('예측 등급 수', len(class_order))
+st.write('**사용 변수:** ' + ', '.join(features))
+st.write('**제외 변수:** City, Date, AQI')
+st.caption('AQI는 AQI_Bucket과 직접적으로 연결되어 있어 정답 누출을 방지하기 위해 제외합니다. 나머지 기체 변수는 선택한 분석 모드에 따라 유지합니다.')
+counts = data[TARGET].value_counts().reindex(class_order, fill_value=0)
+st.bar_chart(counts)
 
-# 실제 데이터에 존재하는 클래스만 순서대로 사용
-class_order = [label for label in CLASS_ORDER if label in model_df[TARGET].unique()]
-model_df = model_df[model_df[TARGET].isin(class_order)].copy()
-
-st.subheader("전처리 결과")
-p1, p2, p3 = st.columns(3)
-p1.metric("레이블 결측 제거 후 행 수", f"{len(model_df):,}")
-p2.metric("사용 핵심 변수", len(FEATURES))
-p3.metric("예측 등급 수", len(class_order))
-
-st.write("사용 변수:", ", ".join(FEATURES))
-st.write("제외한 변수: City, Date, AQI 및 나머지 오염물질 변수")
-st.caption("AQI는 AQI_Bucket과 직접적으로 연결되는 값이므로 예측에 사용하지 않아 데이터 누출을 방지합니다.")
-
-st.subheader("등급별 데이터 수")
-class_counts = model_df[TARGET].value_counts().reindex(class_order, fill_value=0)
-st.bar_chart(class_counts)
-
-# 최소 표본 수 확인
-counts = model_df[TARGET].value_counts()
-if len(counts) < 2 or counts.min() < 2:
-    st.error("각 등급에 최소 2개 이상의 데이터가 있어야 층화 분할이 가능합니다.")
+if counts.min() < 2:
+    st.error('각 등급에 최소 2개 이상의 데이터가 있어야 층화 분할이 가능합니다.')
     st.stop()
 
-# ------------------------------------------------------------
-# 학습
-# ------------------------------------------------------------
-if run_button:
-    with st.spinner("데이터 분할 및 모델 학습 중입니다. 데이터 크기에 따라 잠시 걸릴 수 있습니다."):
-        X = model_df[FEATURES]
-        y = model_df[TARGET]
-
+if run:
+    with st.spinner('데이터 분할, 정규화, 결측치 대체 및 모델 학습 중입니다...'):
+        X = data[features]
+        y = data[TARGET]
         X_train_raw, X_test_raw, y_train, y_test = train_test_split(
-            X, y,
-            test_size=float(test_size),
-            random_state=int(random_state),
-            stratify=y,
+            X, y, test_size=float(test_size), random_state=int(random_state), stratify=y
         )
 
-        # 등급 순서 인코딩: 등급 오차 및 QWK 계산용
-        label_to_num = {label: i for i, label in enumerate(class_order)}
-        y_test_num = y_test.map(label_to_num).to_numpy()
+        # Normalize first, fitting the scaler on training data only.
+        # MinMaxScaler preserves NaN values; imputation is performed after scaling.
+        scaler = MinMaxScaler()
+        X_train_scaled_nan = pd.DataFrame(scaler.fit_transform(X_train_raw), columns=features, index=X_train_raw.index)
+        X_test_scaled_nan = pd.DataFrame(scaler.transform(X_test_raw), columns=features, index=X_test_raw.index)
 
-        results = []
-        fitted = {}
+        metrics_rows = []
         predictions = {}
-        importances = None
-        preprocessing_info = {}
+        confusion_data = {}
+        transformed = {}
+        fitted_models = {}
+        ordinal_notes = {}
 
-        for strategy in ["mean", "median"]:
+        for strategy in ['mean', 'median']:
             imputer = SimpleImputer(strategy=strategy)
-            X_train_imp = pd.DataFrame(
-                imputer.fit_transform(X_train_raw),
-                columns=FEATURES,
-                index=X_train_raw.index,
-            )
-            X_test_imp = pd.DataFrame(
-                imputer.transform(X_test_raw),
-                columns=FEATURES,
-                index=X_test_raw.index,
-            )
+            X_train = pd.DataFrame(imputer.fit_transform(X_train_scaled_nan), columns=features, index=X_train_scaled_nan.index)
+            X_test = pd.DataFrame(imputer.transform(X_test_scaled_nan), columns=features, index=X_test_scaled_nan.index)
+            transformed[strategy] = (X_train, X_test)
 
-            # 훈련 데이터로만 정규화 기준을 학습
-            scaler = MinMaxScaler()
-            X_train_scaled = pd.DataFrame(
-                scaler.fit_transform(X_train_imp),
-                columns=FEATURES,
-                index=X_train_imp.index,
-            )
-            X_test_scaled = pd.DataFrame(
-                scaler.transform(X_test_imp),
-                columns=FEATURES,
-                index=X_test_imp.index,
-            )
-
-            preprocessing_info[strategy] = {
-                "imputer": imputer,
-                "scaler": scaler,
-                "X_train_imputed": X_train_imp,
-                "X_test_imputed": X_test_imp,
-                "X_train_scaled": X_train_scaled,
-                "X_test_scaled": X_test_scaled,
+            models = {
+                '다항 로지스틱 회귀': LogisticRegression(solver='lbfgs', max_iter=5000, random_state=int(random_state)),
+                '랜덤 포레스트': RandomForestClassifier(n_estimators=int(n_estimators), random_state=int(random_state), n_jobs=-1)
             }
+            for model_name, model in models.items():
+                model.fit(X_train, y_train)
+                pred = model.predict(X_test)
+                predictions[(model_name, strategy)] = pred
+                fitted_models[(model_name, strategy)] = model
 
-            # 1) 다항 로지스틱 회귀
-            multi = LogisticRegression(
-                solver="lbfgs",
-                max_iter=3000,
-                random_state=int(random_state),
-            )
-            multi.fit(X_train_scaled, y_train)
-            pred_multi = multi.predict(X_test_scaled)
-
-            # 2) 랜덤 포레스트
-            forest = RandomForestClassifier(
-                n_estimators=int(n_estimators),
-                random_state=int(random_state),
-                n_jobs=-1,
-                class_weight=None,
-            )
-            forest.fit(X_train_scaled, y_train)
-            pred_forest = forest.predict(X_test_scaled)
-
-            fitted[f"다항 로지스틱 ({strategy})"] = multi
-            fitted[f"랜덤 포레스트 ({strategy})"] = forest
-            predictions[f"다항 로지스틱 ({strategy})"] = pred_multi
-            predictions[f"랜덤 포레스트 ({strategy})"] = pred_forest
-
-            # 3) 순서형 로지스틱 회귀 (statsmodels)
-            if STATSMODELS_AVAILABLE:
+            # Ordinal logistic regression (proportional-odds model)
+            if HAS_STATSMODELS:
                 try:
-                    y_train_cat = pd.Categorical(y_train, categories=class_order, ordered=True)
-                    y_train_ord = pd.Series(y_train_cat.codes, index=y_train.index)
-                    ordinal_model = OrderedModel(
-                        y_train_ord,
-                        X_train_scaled,
-                        distr="logit",
-                    )
-                    ordinal_result = ordinal_model.fit(method="bfgs", disp=False, maxiter=1000)
-                    pred_ord_codes = np.asarray(ordinal_result.model.predict(
-                        ordinal_result.params, exog=X_test_scaled
-                    )).argmax(axis=1)
-                    pred_ord = np.array(class_order, dtype=object)[pred_ord_codes]
-                    fitted[f"순서형 로지스틱 ({strategy})"] = ordinal_result
-                    predictions[f"순서형 로지스틱 ({strategy})"] = pred_ord
-                except Exception as exc:
-                    st.warning(f"순서형 로지스틱 회귀({strategy}) 학습에 실패했습니다: {exc}")
+                    y_cat = pd.Categorical(y_train, categories=class_order, ordered=True)
+                    y_codes = pd.Series(y_cat.codes, index=y_train.index)
+                    ordinal = OrderedModel(y_codes, X_train, distr='logit')
+                    ordinal_fit = ordinal.fit(method='bfgs', disp=False, maxiter=2000)
+                    pred_probs = np.asarray(ordinal_fit.model.predict(ordinal_fit.params, exog=X_test))
+                    pred_codes = pred_probs.argmax(axis=1)
+                    pred_ord = np.array(class_order)[pred_codes]
+                    predictions[('순서형 로지스틱 회귀', strategy)] = pred_ord
+                    fitted_models[('순서형 로지스틱 회귀', strategy)] = ordinal_fit
+                    ordinal_notes[strategy] = '수렴 여부: ' + str(bool(getattr(ordinal_fit, 'mle_retvals', {}).get('converged', False)))
+                except Exception as e:
+                    ordinal_notes[strategy] = f'학습 실패: {e}'
+            else:
+                ordinal_notes[strategy] = 'statsmodels가 설치되지 않아 생략됨'
 
-            # 지표 계산
-            for model_name in [
-                f"다항 로지스틱 ({strategy})",
-                f"랜덤 포레스트 ({strategy})",
-            ] + ([f"순서형 로지스틱 ({strategy})"] if f"순서형 로지스틱 ({strategy})" in predictions else []):
-                pred = predictions[model_name]
-                pred_num = pd.Series(pred).map(label_to_num).to_numpy()
-                results.append({
-                    "모델": model_name,
-                    "정확도": accuracy_score(y_test, pred),
-                    "Macro F1": f1_score(y_test, pred, average="macro", zero_division=0),
-                    "평균 등급 오차": mean_absolute_error(y_test_num, pred_num),
-                    "QWK": cohen_kappa_score(y_test_num, pred_num, weights="quadratic"),
-                })
+        label_map = {label: i for i, label in enumerate(class_order)}
+        y_test_num = y_test.map(label_map).to_numpy()
+        for (model_name, strategy), pred in predictions.items():
+            pred_num = pd.Series(pred).map(label_map).to_numpy()
+            metrics_rows.append({
+                '모델': model_name,
+                '결측치 대체': '평균값' if strategy == 'mean' else '중앙값',
+                '정확도(%)': round(accuracy_score(y_test, pred) * 100, 2),
+                'Macro F1(%)': round(f1_score(y_test, pred, average='macro', zero_division=0) * 100, 2),
+                '평균 등급 오차(단계)': round(mean_absolute_error(y_test_num, pred_num), 4),
+                'QWK': round(cohen_kappa_score(y_test_num, pred_num, weights='quadratic'), 4),
+            })
+            confusion_data[(model_name, strategy)] = confusion_matrix(y_test, pred, labels=class_order)
 
-        metrics_df = pd.DataFrame(results).sort_values("Macro F1", ascending=False)
-        st.session_state["aqi_results"] = {
-            "metrics": metrics_df,
-            "fitted": fitted,
-            "predictions": predictions,
-            "y_test": y_test,
-            "y_test_num": y_test_num,
-            "class_order": class_order,
-            "label_to_num": label_to_num,
-            "features": FEATURES,
-            "preprocessing": preprocessing_info,
-            "X_test_raw": X_test_raw,
-            "n_estimators": int(n_estimators),
+        metrics_df = pd.DataFrame(metrics_rows).sort_values('정확도(%)', ascending=False)
+        st.session_state['aqi_results'] = {
+            'metrics': metrics_df,
+            'predictions': predictions,
+            'confusions': confusion_data,
+            'class_order': class_order,
+            'features': features,
+            'train_raw': X_train_raw,
+            'test_raw': X_test_raw,
+            'y_train': y_train,
+            'y_test': y_test,
+            'transformed': transformed,
+            'models': fitted_models,
+            'ordinal_notes': ordinal_notes,
+            'strategy': strategy,
+            'feature_mode': feature_mode,
+            'scaler': scaler,
+            'imputers': {s: SimpleImputer(strategy=s).fit(X_train_scaled_nan) for s in []},
         }
+        # Save exact preprocessing objects for optional export / reproducibility.
+        st.session_state['aqi_results']['scaled_train_nan'] = X_train_scaled_nan
+        st.session_state['aqi_results']['scaled_test_nan'] = X_test_scaled_nan
+        st.session_state['aqi_results']['imputed_train'] = {s: transformed[s][0] for s in transformed}
+        st.session_state['aqi_results']['imputed_test'] = {s: transformed[s][1] for s in transformed}
+        st.success('모델 학습 및 평가가 완료되었습니다.')
 
-# ------------------------------------------------------------
-# 결과 표시
-# ------------------------------------------------------------
-if "aqi_results" not in st.session_state:
-    st.info("왼쪽 메뉴의 '모델 학습 및 분석 실행' 버튼을 눌러 분석을 시작하세요.")
-    st.stop()
+if 'aqi_results' in st.session_state:
+    res = st.session_state['aqi_results']
+    # Avoid displaying old run results after changing variable mode.
+    if res['feature_mode'] != feature_mode:
+        st.info('분석 변수를 변경했습니다. 새 설정으로 다시 학습을 실행하세요.')
+        st.stop()
 
-result = st.session_state["aqi_results"]
-metrics_df = result["metrics"]
+    st.header('3. 모델 성능 비교')
+    st.dataframe(res['metrics'], use_container_width=True, hide_index=True)
+    st.bar_chart(res['metrics'].set_index('모델')['정확도(%)'])
+    st.bar_chart(res['metrics'].set_index('모델')['Macro F1(%)'])
 
-st.header("2. 모델 성능 비교")
-display_metrics = metrics_df.copy()
-for col in ["정확도", "Macro F1", "QWK"]:
-    display_metrics[col] = (display_metrics[col] * 100).round(2).astype(str) + "%"
-display_metrics["평균 등급 오차"] = display_metrics["평균 등급 오차"].round(3)
-st.dataframe(display_metrics, use_container_width=True, hide_index=True)
+    st.header('4. 혼동 행렬 및 분류 성능 히트맵')
+    model_options = list(res['confusions'].keys())
+    selected = st.selectbox('확인할 모델과 결측치 대체 방법', model_options,
+                            format_func=lambda x: f'{x[0]} / {"평균값" if x[1] == "mean" else "중앙값"}')
+    cm = res['confusions'][selected]
+    fig, ax = plt.subplots(figsize=(8, 5))
+    im = ax.imshow(cm, cmap='Blues')
+    ax.set_xticks(range(len(res['class_order'])))
+    ax.set_yticks(range(len(res['class_order'])))
+    ax.set_xticklabels(res['class_order'], rotation=35, ha='right')
+    ax.set_yticklabels(res['class_order'])
+    ax.set_xlabel('예측 등급')
+    ax.set_ylabel('실제 등급')
+    ax.set_title(f'{selected[0]} 혼동 행렬 ({selected[1]})')
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            ax.text(j, i, str(cm[i, j]), ha='center', va='center', color='black')
+    fig.colorbar(im, ax=ax)
+    fig.tight_layout()
+    st.pyplot(fig)
+    plt.close(fig)
 
-best_row = metrics_df.sort_values(["Macro F1", "QWK"], ascending=False).iloc[0]
-st.success(
-    f"현재 실행에서 Macro F1이 가장 높은 모델은 **{best_row['모델']}**이며, "
-    f"정확도 {best_row['정확도']:.2%}, Macro F1 {best_row['Macro F1']:.2%}입니다."
-)
+    st.header('5. 랜덤 포레스트 변수 중요도')
+    imp_choice = st.selectbox('변수 중요도를 확인할 결측치 대체 방법', ['mean', 'median'],
+                              format_func=lambda x: '평균값 대체' if x == 'mean' else '중앙값 대체')
+    rf = res['models'].get(('랜덤 포레스트', imp_choice))
+    if rf is not None:
+        importance = pd.DataFrame({'변수': res['features'], '중요도': rf.feature_importances_}).sort_values('중요도', ascending=False)
+        st.dataframe(importance, use_container_width=True, hide_index=True)
+        st.bar_chart(importance.set_index('변수'))
+        st.caption('변수 중요도는 해당 모델의 예측에 기여한 정도이며, 인과관계나 실제 건강 위험도를 의미하지 않습니다.')
 
-chart_df = metrics_df.set_index("모델")[["정확도", "Macro F1", "QWK"]]
-st.subheader("모델별 성능 지표")
-st.bar_chart(chart_df)
+    st.header('6. 전처리 데이터 및 예측 결과 다운로드')
+    strategy_download = st.selectbox('다운로드할 결측치 대체 방식', ['mean', 'median'],
+                                     format_func=lambda x: '평균값 대체' if x == 'mean' else '중앙값 대체')
+    tr, te = res['imputed_train'][strategy_download], res['imputed_test'][strategy_download]
+    tr_out = tr.copy(); tr_out[TARGET] = res['y_train']
+    te_out = te.copy(); te_out[TARGET] = res['y_test']
+    st.download_button('정규화·결측치 대체 훈련 데이터 CSV', tr_out.to_csv(index=False).encode('utf-8-sig'),
+                       f'train_{strategy_download}_imputed.csv', 'text/csv')
+    st.download_button('정규화·결측치 대체 테스트 데이터 CSV', te_out.to_csv(index=False).encode('utf-8-sig'),
+                       f'test_{strategy_download}_imputed.csv', 'text/csv')
+    pred_frame = pd.DataFrame({'실제 등급': res['y_test'].to_numpy()})
+    for (m, s), p in res['predictions'].items():
+        pred_frame[f'{m}_{s}'] = p
+    st.download_button('전체 모델 예측 결과 CSV', pred_frame.to_csv(index=False).encode('utf-8-sig'),
+                       'all_model_predictions.csv', 'text/csv')
+    st.download_button('모델 성능 비교표 CSV', res['metrics'].to_csv(index=False).encode('utf-8-sig'),
+                       'model_metrics.csv', 'text/csv')
 
-st.caption(
-    "평균 등급 오차는 예측 등급과 실제 등급 사이의 단계 차이를 평균한 값입니다. "
-    "QWK(Quadratic Weighted Kappa)는 등급 간 순서와 오차 크기를 반영합니다."
-)
+    if res['ordinal_notes']:
+        st.header('7. 순서형 로지스틱 회귀 학습 상태')
+        for strategy, note in res['ordinal_notes'].items():
+            st.write(('평균값 대체' if strategy == 'mean' else '중앙값 대체') + ': ' + note)
 
-st.header("3. 혼동 행렬 및 분류 성능")
-model_options = list(result["predictions"].keys())
-selected_model = st.selectbox("확인할 모델 선택", model_options)
-selected_pred = result["predictions"][selected_model]
-cm = confusion_matrix(result["y_test"], selected_pred, labels=result["class_order"])
-
-fig, ax = plt.subplots(figsize=(8, 5))
-im = ax.imshow(cm)
-ax.set_xticks(range(len(result["class_order"])))
-ax.set_yticks(range(len(result["class_order"])))
-ax.set_xticklabels(result["class_order"], rotation=35, ha="right")
-ax.set_yticklabels(result["class_order"])
-ax.set_xlabel("예측 등급")
-ax.set_ylabel("실제 등급")
-ax.set_title(f"혼동 행렬: {selected_model}")
-for i in range(cm.shape[0]):
-    for j in range(cm.shape[1]):
-        ax.text(j, i, str(cm[i, j]), ha="center", va="center")
-fig.colorbar(im, ax=ax)
-st.pyplot(fig)
-plt.close(fig)
-
-report = classification_report(
-    result["y_test"],
-    selected_pred,
-    labels=result["class_order"],
-    output_dict=True,
-    zero_division=0,
-)
-report_df = pd.DataFrame(report).T.round(3)
-st.dataframe(report_df, use_container_width=True)
-
-st.header("4. 랜덤 포레스트 변수 중요도")
-rf_name = "랜덤 포레스트 (median)"
-if rf_name in result["fitted"]:
-    rf_model = result["fitted"][rf_name]
-    importance_df = pd.DataFrame({
-        "변수": FEATURES,
-        "중요도": rf_model.feature_importances_,
-    }).sort_values("중요도", ascending=False)
-    importance_df["중요도(%)"] = (importance_df["중요도"] * 100).round(2)
-    st.bar_chart(importance_df.set_index("변수")["중요도"])
-    st.dataframe(importance_df, use_container_width=True, hide_index=True)
-    st.caption("변수 중요도는 해당 모델의 예측에 기여한 정도이며, 인과관계나 건강 위험도를 의미하지 않습니다.")
-else:
-    st.info("중앙값 대체 랜덤 포레스트 결과가 없습니다.")
-
-st.header("5. 새 데이터로 대기질 등급 예측")
-st.write("아래에 7개 오염물질 농도를 입력하면 중앙값 대체 랜덤 포레스트 모델로 등급을 예측합니다.")
-if rf_name not in result["fitted"]:
-    st.warning("예측 기능을 사용하려면 중앙값 대체 랜덤 포레스트 모델이 학습되어야 합니다.")
-else:
-    med_info = result["preprocessing"]["median"]
-    imputer = med_info["imputer"]
-    scaler = med_info["scaler"]
-    rf_model = result["fitted"][rf_name]
-
-    with st.form("prediction_form"):
-        input_values = {}
-        cols = st.columns(4)
-        for i, feature in enumerate(FEATURES):
-            # 훈련 데이터 중앙값을 기본 입력값으로 사용
-            default_value = float(med_info["X_train_imputed"][feature].median())
-            with cols[i % 4]:
-                input_values[feature] = st.number_input(
-                    feature,
-                    min_value=0.0,
-                    value=max(0.0, default_value),
-                    step=0.1,
-                    format="%.3f",
-                )
-        predict_clicked = st.form_submit_button("대기질 등급 예측", type="primary")
-
-    if predict_clicked:
-        new_df = pd.DataFrame([input_values], columns=FEATURES)
-        new_imputed = pd.DataFrame(imputer.transform(new_df), columns=FEATURES)
-        new_scaled = pd.DataFrame(scaler.transform(new_imputed), columns=FEATURES)
-        predicted_label = rf_model.predict(new_scaled)[0]
-        st.subheader(f"예측 결과: {predicted_label}")
-        if hasattr(rf_model, "predict_proba"):
-            probabilities = rf_model.predict_proba(new_scaled)[0]
-            probability_df = pd.DataFrame({
-                "등급": rf_model.classes_,
-                "예측 확률(%)": probabilities * 100,
-            }).sort_values("예측 확률(%)", ascending=False)
-            st.dataframe(probability_df.round(2), use_container_width=True, hide_index=True)
-            st.bar_chart(probability_df.set_index("등급")["예측 확률(%)"])
-
-st.header("6. 분석 결과 다운로드")
-download_df = pd.DataFrame({
-    "실제 등급": result["y_test"].to_numpy(),
-})
-for name, pred in result["predictions"].items():
-    download_df[name] = pred
-
-d1, d2 = st.columns(2)
-with d1:
-    st.download_button(
-        "성능 비교표 CSV 다운로드",
-        data=metrics_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="aqi_model_metrics.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-with d2:
-    st.download_button(
-        "테스트 데이터 예측 결과 CSV 다운로드",
-        data=download_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="aqi_test_predictions.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-st.divider()
-st.caption(
-    "주의: 이 웹앱의 예측 결과는 학습 데이터와 모델에 기반한 교육·연구용 추정치입니다. "
-    "공식 대기질 측정값이나 건강·안전 판단을 대체하지 않습니다."
-)
+    st.caption('주의: 정규화는 훈련 데이터에만 fit하고 테스트 데이터에는 같은 변환을 적용했습니다. 결측치는 정규화 이후 훈련 데이터의 평균/중앙값으로 대체했습니다.')

@@ -124,6 +124,7 @@ if run:
 
         metrics_rows = []
         predictions = {}
+        train_predictions = {}
         confusion_data = {}
         transformed = {}
         fitted_models = {}
@@ -141,8 +142,10 @@ if run:
             }
             for model_name, model in models.items():
                 model.fit(X_train, y_train)
-                pred = model.predict(X_test)
-                predictions[(model_name, strategy)] = pred
+                pred_train = model.predict(X_train)
+                pred_test = model.predict(X_test)
+                train_predictions[(model_name, strategy)] = pred_train
+                predictions[(model_name, strategy)] = pred_test
                 fitted_models[(model_name, strategy)] = model
 
             # Ordinal logistic regression (proportional-odds model)
@@ -152,10 +155,14 @@ if run:
                     y_codes = pd.Series(y_cat.codes, index=y_train.index)
                     ordinal = OrderedModel(y_codes, X_train, distr='logit')
                     ordinal_fit = ordinal.fit(method='bfgs', disp=False, maxiter=2000)
-                    pred_probs = np.asarray(ordinal_fit.model.predict(ordinal_fit.params, exog=X_test))
-                    pred_codes = pred_probs.argmax(axis=1)
-                    pred_ord = np.array(class_order)[pred_codes]
-                    predictions[('순서형 로지스틱 회귀', strategy)] = pred_ord
+                    train_probs = np.asarray(ordinal_fit.model.predict(ordinal_fit.params, exog=X_train))
+                    test_probs = np.asarray(ordinal_fit.model.predict(ordinal_fit.params, exog=X_test))
+                    train_codes = train_probs.argmax(axis=1)
+                    test_codes = test_probs.argmax(axis=1)
+                    pred_ord_train = np.array(class_order)[train_codes]
+                    pred_ord_test = np.array(class_order)[test_codes]
+                    train_predictions[('순서형 로지스틱 회귀', strategy)] = pred_ord_train
+                    predictions[('순서형 로지스틱 회귀', strategy)] = pred_ord_test
                     fitted_models[('순서형 로지스틱 회귀', strategy)] = ordinal_fit
                     ordinal_notes[strategy] = '수렴 여부: ' + str(bool(getattr(ordinal_fit, 'mle_retvals', {}).get('converged', False)))
                 except Exception as e:
@@ -164,23 +171,56 @@ if run:
                 ordinal_notes[strategy] = 'statsmodels가 설치되지 않아 생략됨'
 
         label_map = {label: i for i, label in enumerate(class_order)}
-        y_test_num = y_test.map(label_map).to_numpy()
-        for (model_name, strategy), pred in predictions.items():
-            pred_num = pd.Series(pred).map(label_map).to_numpy()
+        generalization_rows = []
+        for (model_name, strategy), pred_test in predictions.items():
+            pred_train = train_predictions[(model_name, strategy)]
+            y_train_num = y_train.map(label_map).to_numpy()
+            y_test_num = y_test.map(label_map).to_numpy()
+            pred_train_num = pd.Series(pred_train).map(label_map).to_numpy()
+            pred_test_num = pd.Series(pred_test).map(label_map).to_numpy()
+
+            train_acc = accuracy_score(y_train, pred_train) * 100
+            test_acc = accuracy_score(y_test, pred_test) * 100
+            train_f1 = f1_score(y_train, pred_train, average='macro', zero_division=0) * 100
+            test_f1 = f1_score(y_test, pred_test, average='macro', zero_division=0) * 100
+            train_qwk = cohen_kappa_score(y_train_num, pred_train_num, weights='quadratic')
+            test_qwk = cohen_kappa_score(y_test_num, pred_test_num, weights='quadratic')
+            train_mae = mean_absolute_error(y_train_num, pred_train_num)
+            test_mae = mean_absolute_error(y_test_num, pred_test_num)
+
             metrics_rows.append({
                 '모델': model_name,
                 '결측치 대체': '평균값' if strategy == 'mean' else '중앙값',
-                '정확도(%)': round(accuracy_score(y_test, pred) * 100, 2),
-                'Macro F1(%)': round(f1_score(y_test, pred, average='macro', zero_division=0) * 100, 2),
-                '평균 등급 오차(단계)': round(mean_absolute_error(y_test_num, pred_num), 4),
-                'QWK': round(cohen_kappa_score(y_test_num, pred_num, weights='quadratic'), 4),
+                '정확도(%)': round(test_acc, 2),
+                'Macro F1(%)': round(test_f1, 2),
+                '평균 등급 오차(단계)': round(test_mae, 4),
+                'QWK': round(test_qwk, 4),
             })
-            confusion_data[(model_name, strategy)] = confusion_matrix(y_test, pred, labels=class_order)
+            generalization_rows.append({
+                '모델': model_name,
+                '결측치 대체': '평균값' if strategy == 'mean' else '중앙값',
+                '훈련 정확도(%)': round(train_acc, 2),
+                '테스트 정확도(%)': round(test_acc, 2),
+                '정확도 차이(%p)': round(train_acc - test_acc, 2),
+                '훈련 Macro F1(%)': round(train_f1, 2),
+                '테스트 Macro F1(%)': round(test_f1, 2),
+                'Macro F1 차이(%p)': round(train_f1 - test_f1, 2),
+                '훈련 평균 등급 오차': round(train_mae, 4),
+                '테스트 평균 등급 오차': round(test_mae, 4),
+                '등급 오차 차이': round(test_mae - train_mae, 4),
+                '훈련 QWK': round(train_qwk, 4),
+                '테스트 QWK': round(test_qwk, 4),
+                'QWK 차이': round(train_qwk - test_qwk, 4),
+            })
+            confusion_data[(model_name, strategy)] = confusion_matrix(y_test, pred_test, labels=class_order)
+        generalization_df = pd.DataFrame(generalization_rows)
 
         metrics_df = pd.DataFrame(metrics_rows).sort_values('정확도(%)', ascending=False)
         st.session_state['aqi_results'] = {
             'metrics': metrics_df,
             'predictions': predictions,
+            'train_predictions': train_predictions,
+            'generalization': generalization_df,
             'confusions': confusion_data,
             'class_order': class_order,
             'features': features,
@@ -214,6 +254,11 @@ if 'aqi_results' in st.session_state:
     st.dataframe(res['metrics'], use_container_width=True, hide_index=True)
     st.bar_chart(res['metrics'].set_index('모델')['정확도(%)'])
     st.bar_chart(res['metrics'].set_index('모델')['Macro F1(%)'])
+
+    st.subheader('훈련 데이터와 테스트 데이터 성능 비교')
+    st.caption('정확도·Macro F1·QWK 차이는 훈련값 - 테스트값, 평균 등급 오차 차이는 테스트값 - 훈련값으로 계산합니다. 차이가 클수록 과대적합 가능성을 추가로 살펴볼 필요가 있습니다.')
+    st.dataframe(res['generalization'], use_container_width=True, hide_index=True)
+    st.info('훈련 성능이 테스트 성능보다 높다는 사실만으로 과대적합을 확정할 수는 없습니다. 여러 지표의 차이가 크고 일관적인지, 교차 검증에서도 같은 현상이 나타나는지 함께 확인하세요.')
 
     st.header('4. 혼동 행렬 및 분류 성능 히트맵')
     model_options = list(res['confusions'].keys())
